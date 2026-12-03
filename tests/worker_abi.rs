@@ -394,10 +394,9 @@ fn waf_apply_preserves_existing_zone_rules_and_updates_in_place() {
                 } else {
                     r#"{"success":true,"result":{"id":"ruleset-1","rules":[{"id":"rule-other","ref":"existing_other","action":"block","expression":"(http.host eq \"daystra.com\")","description":"Keep me"},{"id":"rule-vectrune","ref":"vectrune_ratelimit_mcp_vectrune_com","action":"block","expression":"(http.host eq \"mcp.vectrune.com\")","description":"Vectrune rate limit for mcp.vectrune.com"}]}}"#
                 }
-            } else if first_line.starts_with("POST /zones/zone-999/rulesets/ruleset-1/rules") {
-                r#"{"success":true,"result":{"id":"ruleset-1","rules":[{"id":"rule-other"},{"id":"rule-vectrune"}]}}"#
-            } else if first_line
-                .starts_with("PATCH /zones/zone-999/rulesets/ruleset-1/rules/rule-vectrune")
+            } else if first_line.starts_with("POST /zones/zone-999/rulesets/ruleset-1/rules")
+                || first_line
+                    .starts_with("PATCH /zones/zone-999/rulesets/ruleset-1/rules/rule-vectrune")
             {
                 r#"{"success":true,"result":{"id":"ruleset-1","rules":[{"id":"rule-other"},{"id":"rule-vectrune"}]}}"#
             } else {

@@ -230,7 +230,9 @@ impl CloudflareWaf {
             .get(&entrypoint_url)
             .bearer_auth(&token)
             .send()
-            .map_err(|e| WorkerError::Unknown(format!("Network error querying WAF ruleset: {e}")))?;
+            .map_err(|e| {
+                WorkerError::Unknown(format!("Network error querying WAF ruleset: {e}"))
+            })?;
         let existing_status = existing_resp.status();
 
         let (resp, operation) = if existing_status.as_u16() == 404 {
@@ -247,7 +249,9 @@ impl CloudflareWaf {
                 .bearer_auth(&token)
                 .json(&payload)
                 .send()
-                .map_err(|e| WorkerError::Unknown(format!("Network error creating WAF ruleset: {e}")))?;
+                .map_err(|e| {
+                    WorkerError::Unknown(format!("Network error creating WAF ruleset: {e}"))
+                })?;
             (resp, "created_ruleset")
         } else {
             let existing_body: Value = existing_resp
@@ -264,18 +268,25 @@ impl CloudflareWaf {
                 .pointer("/result/id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    WorkerError::Failed("Cloudflare WAF ruleset response missing result.id".to_string())
+                    WorkerError::Failed(
+                        "Cloudflare WAF ruleset response missing result.id".to_string(),
+                    )
                 })?;
             let existing_rule_id = existing_body
                 .pointer("/result/rules")
                 .and_then(Value::as_array)
                 .and_then(|rules| {
                     rules.iter().find_map(|rule| {
-                        let ref_matches = rule.get("ref").and_then(Value::as_str) == Some(rule_ref.as_str());
-                        let expr_matches = rule.get("expression").and_then(Value::as_str) == Some(expression.as_str());
-                        let desc_matches = rule.get("description").and_then(Value::as_str).is_some_and(|d| {
-                            d == description || d.starts_with("Vectrune rate limit for ")
-                        });
+                        let ref_matches =
+                            rule.get("ref").and_then(Value::as_str) == Some(rule_ref.as_str());
+                        let expr_matches = rule.get("expression").and_then(Value::as_str)
+                            == Some(expression.as_str());
+                        let desc_matches = rule
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .is_some_and(|d| {
+                                d == description || d.starts_with("Vectrune rate limit for ")
+                            });
                         if ref_matches || (expr_matches && desc_matches) {
                             rule.get("id").and_then(Value::as_str).map(String::from)
                         } else {
@@ -298,7 +309,9 @@ impl CloudflareWaf {
                     .bearer_auth(&token)
                     .json(&rule_payload)
                     .send()
-                    .map_err(|e| WorkerError::Unknown(format!("Network error updating WAF rule: {e}")))?;
+                    .map_err(|e| {
+                        WorkerError::Unknown(format!("Network error updating WAF rule: {e}"))
+                    })?;
                 (resp, "updated_rule")
             } else {
                 let post_url = format!(
@@ -313,7 +326,9 @@ impl CloudflareWaf {
                     .bearer_auth(&token)
                     .json(&rule_payload)
                     .send()
-                    .map_err(|e| WorkerError::Unknown(format!("Network error adding WAF rule: {e}")))?;
+                    .map_err(|e| {
+                        WorkerError::Unknown(format!("Network error adding WAF rule: {e}"))
+                    })?;
                 (resp, "added_rule")
             }
         };
