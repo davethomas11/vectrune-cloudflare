@@ -60,6 +60,19 @@ pub struct DeployInput {
     pub dry_run: bool,
     #[serde(default)]
     pub output_path: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub api_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AuthInput {
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub api_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,7 +195,12 @@ impl CloudflareWorker {
             .trim_end_matches('/')
     }
 
-    fn resolve_account_id(&self) -> Result<String, WorkerError> {
+    fn resolve_account_id(&self, override_id: Option<&str>) -> Result<String, WorkerError> {
+        if let Some(id) = override_id {
+            if !id.trim().is_empty() {
+                return Ok(id.trim().to_string());
+            }
+        }
         if let Some(ref id) = self.config.account_id {
             if !id.trim().is_empty() {
                 return Ok(id.trim().to_string());
@@ -199,12 +217,17 @@ impl CloudflareWorker {
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
                 WorkerError::Failed(format!(
-                    "Missing Cloudflare account ID (set {env_name} or account_id)"
+                    "Missing Cloudflare account ID (set {env_name}, account_id, or pass via @Vault)"
                 ))
             })
     }
 
-    fn resolve_api_token(&self) -> Result<String, WorkerError> {
+    fn resolve_api_token(&self, override_token: Option<&str>) -> Result<String, WorkerError> {
+        if let Some(tok) = override_token {
+            if !tok.trim().is_empty() {
+                return Ok(tok.trim().to_string());
+            }
+        }
         let env_name = self
             .config
             .api_token_env
@@ -216,7 +239,7 @@ impl CloudflareWorker {
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
                 WorkerError::Failed(format!(
-                    "Missing Cloudflare API token in env var {env_name}"
+                    "Missing Cloudflare API token (set {env_name} or pass via @Vault)"
                 ))
             })
     }
@@ -345,8 +368,8 @@ impl CloudflareWorker {
             }));
         }
 
-        let account_id = self.resolve_account_id()?;
-        let token = self.resolve_api_token()?;
+        let account_id = self.resolve_account_id(input.account_id.as_deref())?;
+        let token = self.resolve_api_token(input.api_token.as_deref())?;
 
         let bindings: Vec<Value> = self
             .config
@@ -459,9 +482,9 @@ impl CloudflareWorker {
         }))
     }
 
-    pub fn status(&self) -> Result<Value, WorkerError> {
-        let account_id = self.resolve_account_id()?;
-        let token = self.resolve_api_token()?;
+    pub fn status(&self, input: AuthInput) -> Result<Value, WorkerError> {
+        let account_id = self.resolve_account_id(input.account_id.as_deref())?;
+        let token = self.resolve_api_token(input.api_token.as_deref())?;
 
         let scripts_url = format!(
             "{}/accounts/{}/workers/scripts",
@@ -524,9 +547,9 @@ impl CloudflareWorker {
         }))
     }
 
-    pub fn delete(&self) -> Result<Value, WorkerError> {
-        let account_id = self.resolve_account_id()?;
-        let token = self.resolve_api_token()?;
+    pub fn delete(&self, input: AuthInput) -> Result<Value, WorkerError> {
+        let account_id = self.resolve_account_id(input.account_id.as_deref())?;
+        let token = self.resolve_api_token(input.api_token.as_deref())?;
         let url = format!(
             "{}/accounts/{}/workers/scripts/{}",
             self.api_base(),
@@ -609,6 +632,17 @@ let cachedApp = null;
 
 export default {{
   async fetch(request, env) {{
+    if (request.method.toUpperCase() === 'OPTIONS') {{
+      return new Response(null, {{
+        status: 204,
+        headers: {{
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version',
+          'Access-Control-Max-Age': '86400',
+        }},
+      }});
+    }}
     const url = new URL(request.url);
     const preloadMemory = await resolvePreloadMemory();
     const seedMemory = {{ ...preloadMemory }};
@@ -636,6 +670,9 @@ export default {{
     }});
 
     const outHeaders = new Headers(resp.headers || {{}});
+    if (outHeaders.has('Access-Control-Allow-Origin')) {{
+      outHeaders.set('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version');
+    }}
     let outBody;
     if (resp.body === undefined || resp.body === null) {{
       outBody = '';

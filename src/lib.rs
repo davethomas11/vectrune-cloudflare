@@ -6,7 +6,7 @@ use std::{ffi::c_void, panic::catch_unwind, ptr, slice};
 
 pub mod worker;
 
-use worker::{BundleInput, CloudflareWorker, DeployInput, WorkerConfig, WorkerError};
+use worker::{AuthInput, BundleInput, CloudflareWorker, DeployInput, WorkerConfig, WorkerError};
 
 const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const INVALID: i32 = 1;
@@ -93,8 +93,28 @@ fn execute(instance: &mut Instance, input: Value) -> (i32, Vec<u8>) {
                 Err(_) => (0, br#"{"outcome":"failed"}"#.to_vec()),
             }
         }
-        "cloudflare.status" => outcome_from_result(worker.status()),
-        "cloudflare.delete" => outcome_from_result(worker.delete()),
+        "cloudflare.status" => {
+            let parsed = if request.input.is_null() {
+                Ok(AuthInput::default())
+            } else {
+                serde_json::from_value::<AuthInput>(request.input)
+            };
+            match parsed {
+                Ok(args) => outcome_from_result(worker.status(args)),
+                Err(_) => (0, br#"{"outcome":"failed"}"#.to_vec()),
+            }
+        }
+        "cloudflare.delete" => {
+            let parsed = if request.input.is_null() {
+                Ok(AuthInput::default())
+            } else {
+                serde_json::from_value::<AuthInput>(request.input)
+            };
+            match parsed {
+                Ok(args) => outcome_from_result(worker.delete(args)),
+                Err(_) => (0, br#"{"outcome":"failed"}"#.to_vec()),
+            }
+        }
         _ => (INVALID, INVALID_JSON.to_vec()),
     }
 }

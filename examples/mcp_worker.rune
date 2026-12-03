@@ -11,7 +11,7 @@ compatibility_date = "2025-03-01"
 custom_domain = "mcp.vectrune.com"
 account_id_env = "CLOUDFLARE_ACCOUNT_ID"
 api_token_env = "CLOUDFLARE_API_TOKEN"
-vars = { DOCS_INDEX_URL = "https://vectrune.com/docs-index.json", CACHE_TTL_SECONDS = "300" }
+vars = { "DOCS_INDEX_URL": "https://vectrune.com/docs-index.json", "CACHE_TTL_SECONDS": "300" }
 
 @Route/POST /workers/mcp/deploy
 run:
