@@ -129,29 +129,28 @@ run:
     }
 
     // Execute the generated Cloudflare Worker ES module in Node to verify real HTTP handling!
-    let check_script = format!(
-        r#"
-import worker from 'file://{}';
-const getResp = await worker.fetch(new Request('https://example.com/hello'), {{}});
+    let check_script = r#"
+import { pathToFileURL } from 'node:url';
+const { default: worker } = await import(pathToFileURL(process.env.WORKER_PATH).href);
+const getResp = await worker.fetch(new Request('https://example.com/hello'), {});
 if (getResp.status !== 200) throw new Error('GET failed: ' + getResp.status);
 const getJson = await getResp.json();
 if (getJson.message !== 'Hello from Rune Edge!') throw new Error('Unexpected GET body: ' + JSON.stringify(getJson));
 
-const postResp = await worker.fetch(new Request('https://example.com/echo', {{
+const postResp = await worker.fetch(new Request('https://example.com/echo', {
   method: 'POST',
-  headers: {{ 'Content-Type': 'application/json' }},
-  body: JSON.stringify({{ ok: true, n: 42 }})
-}}), {{}});
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ ok: true, n: 42 })
+}), {});
 if (postResp.status !== 200) throw new Error('POST failed: ' + postResp.status);
 const postJson = await postResp.json();
 if (postJson.echo.n !== 42) throw new Error('Unexpected POST body: ' + JSON.stringify(postJson));
 console.log('RUNE_WORKER_OK');
-"#,
-        out_path.to_str().unwrap()
-    );
+"#;
 
     let output = Command::new("node")
-        .args(["--input-type=module", "-e", &check_script])
+        .env("WORKER_PATH", &out_path)
+        .args(["--input-type=module", "-e", check_script])
         .output()
         .expect("run node to verify generated worker");
     assert!(
