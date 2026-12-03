@@ -62,10 +62,15 @@ view:
                     code "deleted = cloudflare.delete hello options"
                 dd "Deletes the Worker script from your Cloudflare account."
             pre:
+                code "@App"
+                code "type = REST"
+                code "host = 127.0.0.1"
+                code "port = 3000"
+                code ""
                 code "@Route/POST /deploy"
                 code "run:"
-                code "    options = parse-json body"
-                code "    result = cloudflare.deploy hello options"
+                code "    # Protect local deploy routes with an auth header and never forward raw request bodies."
+                code "    result = cloudflare.deploy hello {\"dry_run\": false}"
                 code "    respond 200 result"
 
 @Style/usage

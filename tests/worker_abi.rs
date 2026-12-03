@@ -109,7 +109,8 @@ run:
         let (status, instance, _) = call_create(&json!({
             "worker": {
                 "script_name": "hello-edge",
-                "source": rune_path.to_str().unwrap()
+                "source": rune_path.to_str().unwrap(),
+                "output_dir": dir.path().to_str().unwrap()
             }
         }));
         assert_eq!(status, 0);
@@ -121,7 +122,7 @@ run:
                 "action": "extension.execute",
                 "input": {
                     "action": "cloudflare.bundle",
-                    "input": { "output_path": out_path.to_str().unwrap() }
+                    "input": { "output_path": "worker.mjs" }
                 }
             }),
         );
@@ -282,33 +283,246 @@ fn deploy_status_and_delete_against_mock_cloudflare_api() {
 }
 
 #[test]
-fn waf_apply_and_status_against_mock_cloudflare_api() {
+fn bundle_and_deploy_reject_unsafe_output_paths() {
+    let dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let script_path = dir.path().join("worker.js");
+    fs::write(
+        &script_path,
+        "export default { fetch() { return new Response('ok'); } };\n",
+    )
+    .unwrap();
+
+    let outside_file = outside.path().join("pwned.js");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_file, dir.path().join("link.js")).unwrap();
+    }
+
+    unsafe {
+        let (status, instance, _) = call_create(&json!({
+            "worker": {
+                "script_name": "safe-paths",
+                "script_path": script_path.to_str().unwrap(),
+                "output_dir": dir.path().to_str().unwrap()
+            }
+        }));
+        assert_eq!(status, 0);
+
+        for bad_path in [
+            outside_file.to_str().unwrap(),
+            "../escape.js",
+            "sub/../../escape.js",
+            "",
+            "app.rune",
+            ".env",
+            #[cfg(unix)]
+            "link.js",
+        ] {
+            let (_, bundle_resp) = call_invoke(
+                instance,
+                &json!({
+                    "version": 1,
+                    "action": "extension.execute",
+                    "input": {
+                        "action": "cloudflare.bundle",
+                        "input": { "output_path": bad_path }
+                    }
+                }),
+            );
+            assert_eq!(
+                bundle_resp["outcome"], "failed",
+                "bundle must reject unsafe path '{bad_path}'"
+            );
+
+            let (_, deploy_resp) = call_invoke(
+                instance,
+                &json!({
+                    "version": 1,
+                    "action": "extension.execute",
+                    "input": {
+                        "action": "cloudflare.deploy",
+                        "input": { "dry_run": true, "output_path": bad_path }
+                    }
+                }),
+            );
+            assert_eq!(
+                deploy_resp["outcome"], "failed",
+                "deploy must reject unsafe path '{bad_path}'"
+            );
+        }
+
+        assert!(!outside_file.exists());
+        vectrune_extension_destroy(instance);
+    }
+}
+
+#[test]
+fn waf_apply_preserves_existing_zone_rules_and_updates_in_place() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen);
 
     let server = thread::spawn(move || {
-        // Expect 4 requests: GET zones, PUT entrypoint, GET zones, GET entrypoint
-        for _ in 0..4 {
+        // Call 1 (add to existing ruleset with unrelated rule):
+        //   1. GET /zones?name=vectrune.com
+        //   2. GET /zones/zone-999/rulesets/phases/http_ratelimit/entrypoint (returns existing unrelated rule)
+        //   3. POST /zones/zone-999/rulesets/ruleset-1/rules (must NOT PUT!)
+        // Call 2 (update existing Vectrune rule in place):
+        //   4. GET /zones?name=vectrune.com
+        //   5. GET /zones/zone-999/rulesets/phases/http_ratelimit/entrypoint (returns unrelated + our rule)
+        //   6. PATCH /zones/zone-999/rulesets/ruleset-1/rules/rule-vectrune (must NOT PUT!)
+        // Call 3 (waf_status):
+        //   7. GET /zones?name=vectrune.com
+        //   8. GET /zones/zone-999/rulesets/phases/http_ratelimit/entrypoint
+        let mut entrypoint_gets = 0u32;
+        for _ in 0..8 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = vec![0u8; 65536];
             let n = stream.read(&mut buf).unwrap_or(0);
             let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
             let first_line = req_text.lines().next().unwrap_or("").to_string();
+            seen_clone.lock().unwrap().push(first_line.clone());
 
             let body = if first_line.starts_with("GET /zones?name=vectrune.com") {
                 r#"{"success":true,"result":[{"id":"zone-999","name":"vectrune.com"}]}"#
             } else if first_line
-                .starts_with("PUT /zones/zone-999/rulesets/phases/http_ratelimit/entrypoint")
-                || first_line
-                    .starts_with("GET /zones/zone-999/rulesets/phases/http_ratelimit/entrypoint")
+                .starts_with("GET /zones/zone-999/rulesets/phases/http_ratelimit/entrypoint")
             {
-                r#"{"success":true,"result":{"id":"ruleset-1","rules":[{"action":"block"}]}}"#
+                entrypoint_gets += 1;
+                if entrypoint_gets == 1 {
+                    r#"{"success":true,"result":{"id":"ruleset-1","rules":[{"id":"rule-other","ref":"existing_other","action":"block","expression":"(http.host eq \"daystra.com\")","description":"Keep me"}]}}"#
+                } else {
+                    r#"{"success":true,"result":{"id":"ruleset-1","rules":[{"id":"rule-other","ref":"existing_other","action":"block","expression":"(http.host eq \"daystra.com\")","description":"Keep me"},{"id":"rule-vectrune","ref":"vectrune_ratelimit_mcp_vectrune_com","action":"block","expression":"(http.host eq \"mcp.vectrune.com\")","description":"Vectrune rate limit for mcp.vectrune.com"}]}}"#
+                }
+            } else if first_line.starts_with("POST /zones/zone-999/rulesets/ruleset-1/rules")
+                || first_line
+                    .starts_with("PATCH /zones/zone-999/rulesets/ruleset-1/rules/rule-vectrune")
+            {
+                r#"{"success":true,"result":{"id":"ruleset-1","rules":[{"id":"rule-other"},{"id":"rule-vectrune"}]}}"#
             } else {
                 r#"{"success":false,"errors":[{"message":"unexpected route"}]}"#
             };
 
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    unsafe {
+        let (status, instance, _) = call_create(&json!({
+            "waf": {
+                "hostname": "mcp.vectrune.com",
+                "requests_per_period": 20,
+                "period": 10,
+                "mitigation_timeout": 10,
+                "api_base": format!("http://{addr}")
+            }
+        }));
+        assert_eq!(status, 0);
+
+        let (_, add_resp) = call_invoke(
+            instance,
+            &json!({
+                "version": 1,
+                "action": "extension.execute",
+                "input": { "action": "cloudflare.waf_apply", "input": { "api_token": "tok-123" } }
+            }),
+        );
+        assert_eq!(add_resp["outcome"], "acknowledged");
+        assert_eq!(add_resp["result"]["applied"], true);
+        assert_eq!(add_resp["result"]["operation"], "added_rule");
+        assert_eq!(add_resp["result"]["ruleset_id"], "ruleset-1");
+
+        let (_, update_resp) = call_invoke(
+            instance,
+            &json!({
+                "version": 1,
+                "action": "extension.execute",
+                "input": { "action": "cloudflare.waf_apply", "input": { "api_token": "tok-123" } }
+            }),
+        );
+        assert_eq!(update_resp["outcome"], "acknowledged");
+        assert_eq!(update_resp["result"]["applied"], true);
+        assert_eq!(update_resp["result"]["operation"], "updated_rule");
+
+        let (_, status_resp) = call_invoke(
+            instance,
+            &json!({
+                "version": 1,
+                "action": "extension.execute",
+                "input": { "action": "cloudflare.waf_status", "input": { "api_token": "tok-123" } }
+            }),
+        );
+        assert_eq!(status_resp["outcome"], "acknowledged");
+        assert_eq!(status_resp["result"]["configured"], true);
+        assert_eq!(status_resp["result"]["matching_rules"], 1);
+        assert_eq!(status_resp["result"]["other_rules_count"], 1);
+
+        vectrune_extension_destroy(instance);
+    }
+
+    server.join().unwrap();
+    let requests = seen.lock().unwrap();
+    assert!(
+        requests.iter().all(|r| !r.starts_with("PUT ")),
+        "waf_apply must never PUT/replace an existing entrypoint ruleset: {requests:?}"
+    );
+    assert!(requests
+        .iter()
+        .any(|r| r.starts_with("POST /zones/zone-999/rulesets/ruleset-1/rules")));
+    assert!(requests
+        .iter()
+        .any(|r| r.starts_with("PATCH /zones/zone-999/rulesets/ruleset-1/rules/rule-vectrune")));
+}
+
+#[test]
+fn waf_apply_creates_entrypoint_when_missing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        // Expect 3 requests: GET zones, GET entrypoint (404), PUT entrypoint (200)
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req_text.lines().next().unwrap_or("").to_string();
+
+            let (status_line, body) = if first_line.starts_with("GET /zones?name=vectrune.com") {
+                (
+                    "HTTP/1.1 200 OK",
+                    r#"{"success":true,"result":[{"id":"zone-999","name":"vectrune.com"}]}"#,
+                )
+            } else if first_line
+                .starts_with("GET /zones/zone-999/rulesets/phases/http_ratelimit/entrypoint")
+            {
+                (
+                    "HTTP/1.1 404 Not Found",
+                    r#"{"success":false,"errors":[{"code":10003,"message":"ruleset not found"}]}"#,
+                )
+            } else if first_line
+                .starts_with("PUT /zones/zone-999/rulesets/phases/http_ratelimit/entrypoint")
+            {
+                (
+                    "HTTP/1.1 200 OK",
+                    r#"{"success":true,"result":{"id":"ruleset-new","rules":[{"id":"rule-1"}]}}"#,
+                )
+            } else {
+                (
+                    "HTTP/1.1 400 Bad Request",
+                    r#"{"success":false,"errors":[{"message":"unexpected route"}]}"#,
+                )
+            };
+
+            let response = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -338,21 +552,111 @@ fn waf_apply_and_status_against_mock_cloudflare_api() {
         );
         assert_eq!(apply_resp["outcome"], "acknowledged");
         assert_eq!(apply_resp["result"]["applied"], true);
-        assert_eq!(apply_resp["result"]["ruleset_id"], "ruleset-1");
-
-        let (_, status_resp) = call_invoke(
-            instance,
-            &json!({
-                "version": 1,
-                "action": "extension.execute",
-                "input": { "action": "cloudflare.waf_status", "input": { "api_token": "tok-123" } }
-            }),
-        );
-        assert_eq!(status_resp["outcome"], "acknowledged");
-        assert_eq!(status_resp["result"]["configured"], true);
+        assert_eq!(apply_resp["result"]["operation"], "created_ruleset");
+        assert_eq!(apply_resp["result"]["ruleset_id"], "ruleset-new");
 
         vectrune_extension_destroy(instance);
     }
 
     server.join().unwrap();
+}
+
+#[test]
+fn waf_apply_rejects_non_10003_404_and_duplicate_matches() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen);
+
+    let server = thread::spawn(move || {
+        // 1-2: GET zones, GET entrypoint -> generic 404 (not code 10003) -> must fail without PUT
+        // 3-4: GET zones, GET entrypoint -> 200 with 2 matching rules -> must fail without PATCH
+        let mut entrypoint_gets = 0u32;
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req_text.lines().next().unwrap_or("").to_string();
+            seen_clone.lock().unwrap().push(first_line.clone());
+
+            let (status_line, body) = if first_line.starts_with("GET /zones?name=vectrune.com") {
+                (
+                    "HTTP/1.1 200 OK",
+                    r#"{"success":true,"result":[{"id":"zone-999","name":"vectrune.com"}]}"#,
+                )
+            } else if first_line
+                .starts_with("GET /zones/zone-999/rulesets/phases/http_ratelimit/entrypoint")
+            {
+                entrypoint_gets += 1;
+                if entrypoint_gets == 1 {
+                    (
+                        "HTTP/1.1 404 Not Found",
+                        r#"{"success":false,"errors":[{"code":7003,"message":"Could not route to endpoint"}]}"#,
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"success":true,"result":{"id":"ruleset-1","rules":[{"id":"r1","action":"block","expression":"(http.host eq \"mcp.vectrune.com\")","description":"Vectrune rate limit for mcp.vectrune.com"},{"id":"r2","action":"block","expression":"(http.host eq \"mcp.vectrune.com\")","description":"Vectrune rate limit for mcp.vectrune.com"}]}}"#,
+                    )
+                }
+            } else {
+                (
+                    "HTTP/1.1 400 Bad Request",
+                    r#"{"success":false,"errors":[{"message":"unexpected route"}]}"#,
+                )
+            };
+
+            let response = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    unsafe {
+        let (status, instance, _) = call_create(&json!({
+            "waf": {
+                "hostname": "mcp.vectrune.com",
+                "requests_per_period": 20,
+                "period": 10,
+                "mitigation_timeout": 10,
+                "api_base": format!("http://{addr}")
+            }
+        }));
+        assert_eq!(status, 0);
+
+        let (_, resp1) = call_invoke(
+            instance,
+            &json!({
+                "version": 1,
+                "action": "extension.execute",
+                "input": { "action": "cloudflare.waf_apply", "input": { "api_token": "tok-123" } }
+            }),
+        );
+        assert_eq!(resp1["outcome"], "failed");
+
+        let (_, resp2) = call_invoke(
+            instance,
+            &json!({
+                "version": 1,
+                "action": "extension.execute",
+                "input": { "action": "cloudflare.waf_apply", "input": { "api_token": "tok-123" } }
+            }),
+        );
+        assert_eq!(resp2["outcome"], "failed");
+
+        vectrune_extension_destroy(instance);
+    }
+
+    server.join().unwrap();
+    let requests = seen.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.starts_with("PUT ") && !r.starts_with("PATCH ") && !r.starts_with("POST ")),
+        "expected no write requests on generic 404 or duplicate matches: {requests:?}"
+    );
 }
