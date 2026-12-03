@@ -66,7 +66,7 @@ fn execute(instance: &mut Instance, input: Value) -> (i32, Vec<u8>) {
     let Ok(request) = serde_json::from_value::<Execute>(input) else {
         return (INVALID, INVALID_JSON.to_vec());
     };
-    if request.action.starts_with("cloudflare.waf.") {
+    if request.action.starts_with("cloudflare.waf_") {
         let Some(waf) = instance.waf.as_ref() else {
             return (0, br#"{"outcome":"failed"}"#.to_vec());
         };
@@ -79,8 +79,8 @@ fn execute(instance: &mut Instance, input: Value) -> (i32, Vec<u8>) {
             return (0, br#"{"outcome":"failed"}"#.to_vec());
         };
         return match request.action.as_str() {
-            "cloudflare.waf.apply" => outcome_from_result(waf.apply(args)),
-            "cloudflare.waf.status" => outcome_from_result(waf.status(args)),
+            "cloudflare.waf_apply" => outcome_from_result(waf.apply(args)),
+            "cloudflare.waf_status" => outcome_from_result(waf.status(args)),
             _ => (INVALID, INVALID_JSON.to_vec()),
         };
     }
@@ -257,7 +257,7 @@ pub unsafe extern "C" fn vectrune_extension_invoke(
                 match (request.action.as_str(), request.input) {
                     ("extension.describe", Value::Null) => (
                         0,
-                        br#"{"version":1,"owner":"cloudflare","sections":["CloudflareWorker","CloudflareWAF"],"actions":["cloudflare.bundle","cloudflare.deploy","cloudflare.status","cloudflare.delete","cloudflare.waf.apply","cloudflare.waf.status"],"execution":1}"#.to_vec(),
+                        br#"{"version":1,"owner":"cloudflare","sections":["CloudflareWorker","CloudflareWAF"],"actions":["cloudflare.bundle","cloudflare.deploy","cloudflare.status","cloudflare.delete","cloudflare.waf_apply","cloudflare.waf_status"],"execution":1}"#.to_vec(),
                     ),
                     ("extension.execute", input) => execute(instance, input),
                     _ => (INVALID, INVALID_JSON.to_vec()),

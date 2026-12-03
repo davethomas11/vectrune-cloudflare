@@ -74,8 +74,8 @@ fn abi_discovery_returns_cloudflare_descriptor() {
                 "cloudflare.deploy",
                 "cloudflare.status",
                 "cloudflare.delete",
-                "cloudflare.waf.apply",
-                "cloudflare.waf.status"
+                "cloudflare.waf_apply",
+                "cloudflare.waf_status"
             ])
         );
         vectrune_extension_destroy(instance);
@@ -333,7 +333,7 @@ fn waf_apply_and_status_against_mock_cloudflare_api() {
             &json!({
                 "version": 1,
                 "action": "extension.execute",
-                "input": { "action": "cloudflare.waf.apply", "input": { "api_token": "tok-123" } }
+                "input": { "action": "cloudflare.waf_apply", "input": { "api_token": "tok-123" } }
             }),
         );
         assert_eq!(apply_resp["outcome"], "acknowledged");
@@ -345,7 +345,7 @@ fn waf_apply_and_status_against_mock_cloudflare_api() {
             &json!({
                 "version": 1,
                 "action": "extension.execute",
-                "input": { "action": "cloudflare.waf.status", "input": { "api_token": "tok-123" } }
+                "input": { "action": "cloudflare.waf_status", "input": { "api_token": "tok-123" } }
             }),
         );
         assert_eq!(status_resp["outcome"], "acknowledged");
