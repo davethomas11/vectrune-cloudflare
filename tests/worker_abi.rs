@@ -63,14 +63,19 @@ fn abi_discovery_returns_cloudflare_descriptor() {
         );
         assert_eq!(inv_status, 0);
         assert_eq!(desc["owner"], "cloudflare");
-        assert_eq!(desc["sections"], json!(["CloudflareWorker"]));
+        assert_eq!(
+            desc["sections"],
+            json!(["CloudflareWorker", "CloudflareWAF"])
+        );
         assert_eq!(
             desc["actions"],
             json!([
                 "cloudflare.bundle",
                 "cloudflare.deploy",
                 "cloudflare.status",
-                "cloudflare.delete"
+                "cloudflare.delete",
+                "cloudflare.waf.apply",
+                "cloudflare.waf.status"
             ])
         );
         vectrune_extension_destroy(instance);
@@ -274,4 +279,80 @@ fn deploy_status_and_delete_against_mock_cloudflare_api() {
 
     server.join().unwrap();
     assert_eq!(seen_requests.lock().unwrap().len(), 6);
+}
+
+#[test]
+fn waf_apply_and_status_against_mock_cloudflare_api() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        // Expect 4 requests: GET zones, PUT entrypoint, GET zones, GET entrypoint
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req_text.lines().next().unwrap_or("").to_string();
+
+            let body = if first_line.starts_with("GET /zones?name=vectrune.com") {
+                r#"{"success":true,"result":[{"id":"zone-999","name":"vectrune.com"}]}"#
+            } else if first_line
+                .starts_with("PUT /zones/zone-999/rulesets/phases/http_ratelimit/entrypoint")
+                || first_line
+                    .starts_with("GET /zones/zone-999/rulesets/phases/http_ratelimit/entrypoint")
+            {
+                r#"{"success":true,"result":{"id":"ruleset-1","rules":[{"action":"block"}]}}"#
+            } else {
+                r#"{"success":false,"errors":[{"message":"unexpected route"}]}"#
+            };
+
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    unsafe {
+        let (status, instance, _) = call_create(&json!({
+            "waf": {
+                "hostname": "mcp.vectrune.com",
+                "requests_per_period": 20,
+                "period": 10,
+                "mitigation_timeout": 10,
+                "api_base": format!("http://{addr}")
+            }
+        }));
+        assert_eq!(status, 0);
+
+        let (_, apply_resp) = call_invoke(
+            instance,
+            &json!({
+                "version": 1,
+                "action": "extension.execute",
+                "input": { "action": "cloudflare.waf.apply", "input": { "api_token": "tok-123" } }
+            }),
+        );
+        assert_eq!(apply_resp["outcome"], "acknowledged");
+        assert_eq!(apply_resp["result"]["applied"], true);
+        assert_eq!(apply_resp["result"]["ruleset_id"], "ruleset-1");
+
+        let (_, status_resp) = call_invoke(
+            instance,
+            &json!({
+                "version": 1,
+                "action": "extension.execute",
+                "input": { "action": "cloudflare.waf.status", "input": { "api_token": "tok-123" } }
+            }),
+        );
+        assert_eq!(status_resp["outcome"], "acknowledged");
+        assert_eq!(status_resp["result"]["configured"], true);
+
+        vectrune_extension_destroy(instance);
+    }
+
+    server.join().unwrap();
 }

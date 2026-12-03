@@ -644,23 +644,34 @@ export default {{
       }});
     }}
     const url = new URL(request.url);
-    const preloadMemory = await resolvePreloadMemory();
-    const seedMemory = {{ ...preloadMemory }};
-    if (env && typeof env === 'object') {{
-      seedMemory.env = env;
+    const method = request.method.toUpperCase();
+    const MAX_BODY_BYTES = 16384;
+    const contentLength = Number(request.headers.get('content-length') || 0);
+    if (contentLength > MAX_BODY_BYTES) {{
+      return new Response(JSON.stringify({{ error: 'Payload too large (max 16 KiB)' }}), {{
+        status: 413,
+        headers: {{ 'Content-Type': 'application/json; charset=utf-8' }},
+      }});
     }}
+    const bodyText = (method === 'GET' || method === 'HEAD') ? undefined : await request.text();
+    if (bodyText !== undefined && bodyText.length > MAX_BODY_BYTES) {{
+      return new Response(JSON.stringify({{ error: 'Payload too large (max 16 KiB)' }}), {{
+        status: 413,
+        headers: {{ 'Content-Type': 'application/json; charset=utf-8' }},
+      }});
+    }}
+
+    const preloadMemory = await resolvePreloadMemory();
     if (!cachedApp) {{
-      cachedApp = createRestApp(PARSED_DOC, {{ memory: seedMemory }});
+      cachedApp = createRestApp(PARSED_DOC, {{ memory: {{ ...preloadMemory }} }});
     }} else {{
-      Object.assign(cachedApp.memoryStore, seedMemory);
+      Object.assign(cachedApp.memoryStore, preloadMemory);
     }}
 
     const headers = {{}};
     for (const [k, v] of request.headers.entries()) {{
       headers[k] = v;
     }}
-    const method = request.method.toUpperCase();
-    const bodyText = (method === 'GET' || method === 'HEAD') ? undefined : await request.text();
 
     const resp = cachedApp.request({{
       method,

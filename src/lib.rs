@@ -4,8 +4,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{ffi::c_void, panic::catch_unwind, ptr, slice};
 
+pub mod waf;
 pub mod worker;
 
+use waf::{CloudflareWaf, WafConfig};
 use worker::{AuthInput, BundleInput, CloudflareWorker, DeployInput, WorkerConfig, WorkerError};
 
 const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -23,12 +25,14 @@ pub struct Buffer {
 
 struct Instance {
     worker: Option<CloudflareWorker>,
+    waf: Option<CloudflareWaf>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     worker: Option<WorkerConfig>,
+    waf: Option<WafConfig>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +66,25 @@ fn execute(instance: &mut Instance, input: Value) -> (i32, Vec<u8>) {
     let Ok(request) = serde_json::from_value::<Execute>(input) else {
         return (INVALID, INVALID_JSON.to_vec());
     };
+    if request.action.starts_with("cloudflare.waf.") {
+        let Some(waf) = instance.waf.as_ref() else {
+            return (0, br#"{"outcome":"failed"}"#.to_vec());
+        };
+        let parsed = if request.input.is_null() {
+            Ok(AuthInput::default())
+        } else {
+            serde_json::from_value::<AuthInput>(request.input)
+        };
+        let Ok(args) = parsed else {
+            return (0, br#"{"outcome":"failed"}"#.to_vec());
+        };
+        return match request.action.as_str() {
+            "cloudflare.waf.apply" => outcome_from_result(waf.apply(args)),
+            "cloudflare.waf.status" => outcome_from_result(waf.status(args)),
+            _ => (INVALID, INVALID_JSON.to_vec()),
+        };
+    }
+
     let Some(worker) = instance.worker.as_ref() else {
         return (0, br#"{"outcome":"failed"}"#.to_vec());
     };
@@ -180,8 +203,22 @@ pub unsafe extern "C" fn vectrune_extension_create(
             },
             None => None,
         };
+        let waf = match config.waf {
+            Some(cfg) => match CloudflareWaf::new(cfg) {
+                Ok(waf) => Some(waf),
+                Err(WorkerError::InvalidConfig(_)) => {
+                    response(out, INVALID_JSON);
+                    return INVALID;
+                }
+                Err(_) => {
+                    response(out, INTERNAL_JSON);
+                    return INTERNAL;
+                }
+            },
+            None => None,
+        };
         response(out, CREATED_JSON);
-        *instance = Box::into_raw(Box::new(Instance { worker })).cast();
+        *instance = Box::into_raw(Box::new(Instance { worker, waf })).cast();
         0
     }) {
         Ok(status) => status,
@@ -220,7 +257,7 @@ pub unsafe extern "C" fn vectrune_extension_invoke(
                 match (request.action.as_str(), request.input) {
                     ("extension.describe", Value::Null) => (
                         0,
-                        br#"{"version":1,"owner":"cloudflare","sections":["CloudflareWorker"],"actions":["cloudflare.bundle","cloudflare.deploy","cloudflare.status","cloudflare.delete"],"execution":1}"#.to_vec(),
+                        br#"{"version":1,"owner":"cloudflare","sections":["CloudflareWorker","CloudflareWAF"],"actions":["cloudflare.bundle","cloudflare.deploy","cloudflare.status","cloudflare.delete","cloudflare.waf.apply","cloudflare.waf.status"],"execution":1}"#.to_vec(),
                     ),
                     ("extension.execute", input) => execute(instance, input),
                     _ => (INVALID, INVALID_JSON.to_vec()),
