@@ -1,6 +1,6 @@
 [package]
 name = "vectrune_cloudflare"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 publish = false
 description = "Vectrune native extension for bundling, deploying, and managing Cloudflare Workers (@CloudflareWorker)"

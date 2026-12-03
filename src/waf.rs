@@ -1,4 +1,4 @@
-use crate::worker::{AuthInput, WorkerError};
+use crate::worker::{deserialize_u32_lossy, AuthInput, WorkerError};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -12,11 +12,17 @@ const DEFAULT_API_TOKEN_ENV: &str = "CLOUDFLARE_API_TOKEN";
 #[serde(deny_unknown_fields)]
 pub struct WafConfig {
     pub hostname: String,
-    #[serde(default = "default_requests_per_period")]
+    #[serde(
+        default = "default_requests_per_period",
+        deserialize_with = "deserialize_u32_lossy"
+    )]
     pub requests_per_period: u32,
-    #[serde(default = "default_period")]
+    #[serde(default = "default_period", deserialize_with = "deserialize_u32_lossy")]
     pub period: u32,
-    #[serde(default = "default_mitigation_timeout")]
+    #[serde(
+        default = "default_mitigation_timeout",
+        deserialize_with = "deserialize_u32_lossy"
+    )]
     pub mitigation_timeout: u32,
     #[serde(default = "default_action")]
     pub action: String,
