@@ -1,0 +1,22 @@
+version = 1
+
+[package]
+name = "vectrune-cloudflare"
+version = "0.1.0"
+description = "Deploy and manage Cloudflare Workers from Vectrune apps, supporting both .rune apps and ES module Worker scripts"
+license = "MIT"
+repository = "https://github.com/davethomas11/vectrune-cloudflare"
+readme = "README.md"
+keywords = ["cloudflare", "workers", "edge", "serverless"]
+
+[compatibility]
+vectrune = ">=0.3.14"
+hosts = ["native"]
+app_types = ["REST"]
+
+[native]
+owner = "cloudflare"
+actions = ["cloudflare.bundle", "cloudflare.deploy", "cloudflare.status", "cloudflare.delete"]
+
+[native.sections]
+CloudflareWorker = "worker"

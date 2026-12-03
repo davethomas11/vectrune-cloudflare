@@ -1,0 +1,27 @@
+import "pkg:cloudflare"
+
+@App
+type = REST
+port = 3000
+
+@CloudflareWorker/hello
+script_name = "vectrune-hello-edge"
+source = "hello_edge.rune"
+compatibility_date = "2025-03-01"
+account_id_env = "CLOUDFLARE_ACCOUNT_ID"
+api_token_env = "CLOUDFLARE_API_TOKEN"
+
+@Route/POST /bundle
+run:
+    report = cloudflare.bundle hello {"output_path": "dist/hello-worker.js"}
+    respond 200 report
+
+@Route/POST /deploy
+run:
+    result = cloudflare.deploy hello {}
+    respond 200 result
+
+@Route/GET /status
+run:
+    status = cloudflare.status hello {}
+    respond 200 status

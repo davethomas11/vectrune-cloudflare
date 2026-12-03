@@ -1,0 +1,115 @@
+#!RUNE
+
+@App
+name = Vectrune Cloudflare usage guide
+type = REST
+
+@Frontend
+type = rune-web
+path = %ROOT%
+page = usage
+
+@Page/usage
+title = Vectrune Cloudflare — How to use
+style = usage
+view:
+    main:
+        h1 "Vectrune Cloudflare"
+        p .lead "Bundle, deploy, and manage Cloudflare Workers from native Rune REST apps — supporting both pure .rune edge APIs and custom ES module Workers."
+        nav aria-label="Project links":
+            a href=https://vectrune.com/artifacts/ "Add-on catalog"
+            a href=https://github.com/davethomas11/vectrune-cloudflare/releases "Release downloads"
+            a href=https://github.com/davethomas11/vectrune-cloudflare/tree/main/examples "Runnable examples"
+        section:
+            h2 "Install and approve"
+            p "Use Vectrune v0.3.14 or newer with native package support. Replace LIBRARY with the matching shared library from the release archive."
+            pre:
+                code "vectrune deps add cloudflare"
+                code "vectrune native approve cloudflare LIBRARY"
+            p "Native approval is available on macOS and Linux. Pass --sha256 DIGEST in scripts and CI."
+        section:
+            h2 "Rune import"
+            pre:
+                code "import \"pkg:cloudflare\""
+            p "This import enables @CloudflareWorker sections and cloudflare.* actions in native REST apps."
+        section:
+            h2 "Section"
+            dl:
+                dt:
+                    code "@CloudflareWorker/<instance>"
+                dd "Declares a Cloudflare Worker deployment. Set script_name and either source (a .rune REST app bundled with an embedded 70 KB V8 runtime) or script_path (an ES module Worker file). Credentials are read from environment variables (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN by default)."
+            pre:
+                code "@CloudflareWorker/hello"
+                code "script_name = \"vectrune-hello-edge\""
+                code "source = \"hello_edge.rune\""
+                code "compatibility_date = \"2025-03-01\""
+                code "custom_domain = \"api.example.com\""
+                code "account_id_env = \"CLOUDFLARE_ACCOUNT_ID\""
+                code "api_token_env = \"CLOUDFLARE_API_TOKEN\""
+        section:
+            h2 "Package commands"
+            dl:
+                dt:
+                    code "report = cloudflare.bundle hello options"
+                dd "Builds the self-contained Cloudflare Worker ES module locally without calling Cloudflare. Pass an options object with optional output_path."
+                dt:
+                    code "result = cloudflare.deploy hello options"
+                dd "Uploads the Worker module, binds plain-text vars, and attaches custom_domain if configured. Set dry_run = true in options to validate locally."
+                dt:
+                    code "status = cloudflare.status hello options"
+                dd "Returns whether the script exists, its etag, last modified time, and bound custom domains."
+                dt:
+                    code "deleted = cloudflare.delete hello options"
+                dd "Deletes the Worker script from your Cloudflare account."
+            pre:
+                code "@Route/POST /deploy"
+                code "run:"
+                code "    options = parse-json body"
+                code "    result = cloudflare.deploy hello options"
+                code "    respond 200 result"
+
+@Style/usage
+rules:
+    body:
+        margin = 0
+        background = #f2f7f5
+        color = #18373c
+        font-family = system-ui, sans-serif
+        line-height = 1.6
+    main:
+        max-width = 48rem
+        margin = 0 auto
+        padding = 2.5rem 1rem
+    h1:
+        margin = 0
+        font-size = clamp(2rem, 5vw, 3.25rem)
+        line-height = 1.15
+    h2:
+        margin-top = 0
+        line-height = 1.25
+    .lead:
+        font-size = 1.15rem
+    nav:
+        display = flex
+        flex-wrap = wrap
+        gap = 0.5rem 1.25rem
+        margin-bottom = 1.5rem
+    a:
+        color = #215d62
+    section:
+        padding = clamp(1rem, 3vw, 1.5rem)
+        background = #ffffff
+        border = 1px solid #d5e4df
+        border-radius = 0.8rem
+        margin-bottom = 1rem
+    pre:
+        padding = 0.85rem 1rem
+        background = #18373c
+        color = #ffffff
+        border-radius = 0.5rem
+        overflow-x = auto
+    pre code:
+        display = block
+        min-height = 1.6em
+    dd:
+        margin = 0 0 1rem

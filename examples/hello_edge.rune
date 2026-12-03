@@ -1,0 +1,12 @@
+@App
+type = REST
+cors = *
+
+@Route/GET /hello
+run:
+    respond 200 {"message": "Hello from Vectrune on Cloudflare Workers!"}
+
+@Route/POST /echo
+run:
+    payload = parse-json body
+    respond 200 {"echo": payload}

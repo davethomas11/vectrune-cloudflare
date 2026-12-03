@@ -1,0 +1,108 @@
+name: Connector release artifacts
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/package_release.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'vectrune.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            library: libvectrune_cloudflare.so
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            library: libvectrune_cloudflare.dylib
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            library: libvectrune_cloudflare.dylib
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            library: vectrune_cloudflare.dll
+    env:
+      TARGET: ${{ matrix.target }}
+      VECTRUNE_CLOUDFLARE_LIBRARY: target/${{ matrix.target }}/release/${{ matrix.library }}
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build release library
+        run: cargo build --locked --release --target "$TARGET"
+      - name: Package release archive
+        run: python scripts/package_release.py --target "$TARGET" --library "$VECTRUNE_CLOUDFLARE_LIBRARY" --output dist --tag "$RELEASE_TAG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: connector-${{ matrix.target }}
+          path: dist/vectrune-cloudflare-*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: connector-*
+          path: dist
+          merge-multiple: true
+      - name: Publish archives and checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum -- *.tar.gz *.zip > SHA256SUMS
+          gh release create "$RELEASE_TAG" --verify-tag --generate-notes -- *.tar.gz *.zip SHA256SUMS
+
+  catalog:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: davethomas11/vectrune
+          ref: main
+          persist-credentials: false
+      - name: Open catalog pull request
+        env:
+          GH_TOKEN: ${{ secrets.VECTRUNE_CATALOG_TOKEN }}
+          CATALOG_FORK: ${{ vars.VECTRUNE_CATALOG_FORK }}
+          PROMOTE: ${{ vars.VECTRUNE_CATALOG_PROMOTE }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "Catalog submission is disabled. Set the VECTRUNE_CATALOG_TOKEN repository secret."
+            exit 0
+          fi
+          args=(--package cloudflare --repository "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME")
+          if [ -n "$CATALOG_FORK" ]; then args+=(--fork "$CATALOG_FORK"); fi
+          if [ "$PROMOTE" = true ]; then args+=(--promote); fi
+          python3 teaching_website/submit_catalog_release.py "${args[@]}"

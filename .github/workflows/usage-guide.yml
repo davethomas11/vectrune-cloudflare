@@ -1,0 +1,63 @@
+name: Publish usage guide
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/usage.rune'
+      - '.github/workflows/usage-guide.yml'
+  pull_request:
+    paths:
+      - 'docs/usage.rune'
+      - '.github/workflows/usage-guide.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: usage-guide-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Vectrune compiler
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libasound2t64
+          mkdir -p "$RUNNER_TEMP/vectrune-compiler"
+          cd "$RUNNER_TEMP/vectrune-compiler"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/davethomas11/vectrune/releases/download/v0.3.13/vectrune-linux-x86_64.tar.gz \
+            --output vectrune.tar.gz
+          echo 'b90214c7db587a7f711413128a29ad85c364807585d0cbeddf81dc4795f18f0b  vectrune.tar.gz' | sha256sum --check
+          tar -xzf vectrune.tar.gz vectrune
+          echo "$RUNNER_TEMP/vectrune-compiler" >> "$GITHUB_PATH"
+      - name: Render and check the usage guide
+        run: |
+          set -euo pipefail
+          mkdir -p _site
+          vectrune docs/usage.rune -o html > _site/index.html
+          grep -q '<title>.*How to use</title>' _site/index.html
+          grep -q '<h1>Vectrune ' _site/index.html
+          touch _site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: render
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
