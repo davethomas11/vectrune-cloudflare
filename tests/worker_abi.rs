@@ -314,6 +314,8 @@ fn bundle_and_deploy_reject_unsafe_output_paths() {
             "../escape.js",
             "sub/../../escape.js",
             "",
+            "app.rune",
+            ".env",
             #[cfg(unix)]
             "link.js",
         ] {
@@ -459,6 +461,8 @@ fn waf_apply_preserves_existing_zone_rules_and_updates_in_place() {
         );
         assert_eq!(status_resp["outcome"], "acknowledged");
         assert_eq!(status_resp["result"]["configured"], true);
+        assert_eq!(status_resp["result"]["matching_rules"], 1);
+        assert_eq!(status_resp["result"]["other_rules_count"], 1);
 
         vectrune_extension_destroy(instance);
     }
@@ -555,4 +559,104 @@ fn waf_apply_creates_entrypoint_when_missing() {
     }
 
     server.join().unwrap();
+}
+
+#[test]
+fn waf_apply_rejects_non_10003_404_and_duplicate_matches() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen);
+
+    let server = thread::spawn(move || {
+        // 1-2: GET zones, GET entrypoint -> generic 404 (not code 10003) -> must fail without PUT
+        // 3-4: GET zones, GET entrypoint -> 200 with 2 matching rules -> must fail without PATCH
+        let mut entrypoint_gets = 0u32;
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req_text.lines().next().unwrap_or("").to_string();
+            seen_clone.lock().unwrap().push(first_line.clone());
+
+            let (status_line, body) = if first_line.starts_with("GET /zones?name=vectrune.com") {
+                (
+                    "HTTP/1.1 200 OK",
+                    r#"{"success":true,"result":[{"id":"zone-999","name":"vectrune.com"}]}"#,
+                )
+            } else if first_line
+                .starts_with("GET /zones/zone-999/rulesets/phases/http_ratelimit/entrypoint")
+            {
+                entrypoint_gets += 1;
+                if entrypoint_gets == 1 {
+                    (
+                        "HTTP/1.1 404 Not Found",
+                        r#"{"success":false,"errors":[{"code":7003,"message":"Could not route to endpoint"}]}"#,
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"success":true,"result":{"id":"ruleset-1","rules":[{"id":"r1","action":"block","expression":"(http.host eq \"mcp.vectrune.com\")","description":"Vectrune rate limit for mcp.vectrune.com"},{"id":"r2","action":"block","expression":"(http.host eq \"mcp.vectrune.com\")","description":"Vectrune rate limit for mcp.vectrune.com"}]}}"#,
+                    )
+                }
+            } else {
+                (
+                    "HTTP/1.1 400 Bad Request",
+                    r#"{"success":false,"errors":[{"message":"unexpected route"}]}"#,
+                )
+            };
+
+            let response = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    unsafe {
+        let (status, instance, _) = call_create(&json!({
+            "waf": {
+                "hostname": "mcp.vectrune.com",
+                "requests_per_period": 20,
+                "period": 10,
+                "mitigation_timeout": 10,
+                "api_base": format!("http://{addr}")
+            }
+        }));
+        assert_eq!(status, 0);
+
+        let (_, resp1) = call_invoke(
+            instance,
+            &json!({
+                "version": 1,
+                "action": "extension.execute",
+                "input": { "action": "cloudflare.waf_apply", "input": { "api_token": "tok-123" } }
+            }),
+        );
+        assert_eq!(resp1["outcome"], "failed");
+
+        let (_, resp2) = call_invoke(
+            instance,
+            &json!({
+                "version": 1,
+                "action": "extension.execute",
+                "input": { "action": "cloudflare.waf_apply", "input": { "api_token": "tok-123" } }
+            }),
+        );
+        assert_eq!(resp2["outcome"], "failed");
+
+        vectrune_extension_destroy(instance);
+    }
+
+    server.join().unwrap();
+    let requests = seen.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.starts_with("PUT ") && !r.starts_with("PATCH ") && !r.starts_with("POST ")),
+        "expected no write requests on generic 404 or duplicate matches: {requests:?}"
+    );
 }

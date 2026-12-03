@@ -14,7 +14,7 @@ api_token_env = "CLOUDFLARE_API_TOKEN"
 
 @Route/POST /bundle
 run:
-    report = cloudflare.bundle hello {"output_path": "dist/hello-worker.js"}
+    report = cloudflare.bundle hello {"output_path": "hello-worker.js"}
     respond 200 report
 
 @Route/POST /deploy

@@ -389,12 +389,30 @@ impl CloudflareWorker {
                 "output_path must name a file".to_string(),
             ));
         }
+        let has_js_ext = clean_rel
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"));
+        if !has_js_ext {
+            return Err(WorkerError::Failed(
+                "output_path must end with .js or .mjs".to_string(),
+            ));
+        }
 
         let base_dir = match self.config.output_dir.as_deref() {
             Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
-            _ => env::current_dir().map_err(|e| {
-                WorkerError::Failed(format!("Failed to resolve working directory: {e}"))
-            })?,
+            _ => {
+                let cwd = env::current_dir().map_err(|e| {
+                    WorkerError::Failed(format!("Failed to resolve working directory: {e}"))
+                })?;
+                let default_dist = cwd.join("dist");
+                if !default_dist.exists() {
+                    fs::create_dir_all(&default_dist).map_err(|e| {
+                        WorkerError::Failed(format!("Failed to create default dist directory: {e}"))
+                    })?;
+                }
+                default_dist
+            }
         };
         let canonical_base = fs::canonicalize(&base_dir).map_err(|e| {
             WorkerError::Failed(format!(
