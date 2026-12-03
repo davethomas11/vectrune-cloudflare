@@ -31,6 +31,13 @@ Supports two Worker authoring modes:
 | `vars` | No | Map of plain-text environment variables bound on the Worker. |
 | `preload` | No | Map of `@Memory` key → JSON URL fetched and edge-cached via `ETag` before running `.rune` routes. |
 | `preload_ttl_seconds` | No | Edge cache TTL for `preload` URLs (default `300`). |
+| `output_dir` | No | Base directory for relative `output_path` writes during `bundle`/`deploy` (defaults to the current working directory). Absolute paths, `..` traversal, and symlinks are rejected. |
+
+## Security Notes
+
+- **Bind local management apps to loopback (`host = 127.0.0.1`)** and protect mutating routes (`/deploy`, `/bundle`, `/delete`, `/waf`) with an explicit auth header (such as `Authorization: Bearer ...`) so other websites cannot trigger them via cross-site browser requests.
+- **Do not pass raw HTTP request bodies directly** into `cloudflare.bundle` or `cloudflare.deploy`; construct an explicit allowlisted options object instead.
+- **`cloudflare.waf_apply` is non-destructive:** it inspects the zone's existing `http_ratelimit` entrypoint ruleset and uses `POST .../rules` (to add) or `PATCH .../rules/{rule_id}` (to update its own managed rule in place), leaving all other rate-limit rules in the zone untouched. It only calls `PUT .../entrypoint` when the zone has no `http_ratelimit` entrypoint ruleset yet (HTTP 404).
 
 ## Local Build & Approval
 

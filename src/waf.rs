@@ -180,10 +180,23 @@ impl CloudflareWaf {
             })
     }
 
+    fn rule_ref(&self) -> String {
+        let mut slug = String::from("vectrune_ratelimit_");
+        for b in self.config.hostname.bytes() {
+            if b.is_ascii_alphanumeric() {
+                slug.push((b as char).to_ascii_lowercase());
+            } else {
+                slug.push('_');
+            }
+        }
+        slug.truncate(64);
+        slug
+    }
+
     pub fn apply(&self, input: AuthInput) -> Result<Value, WorkerError> {
         let token = self.resolve_token(input.api_token.as_deref())?;
         let zone_id = self.resolve_zone_id(&token)?;
-        let url = format!(
+        let entrypoint_url = format!(
             "{}/zones/{}/rulesets/phases/http_ratelimit/entrypoint",
             self.api_base(),
             zone_id
@@ -194,34 +207,117 @@ impl CloudflareWaf {
             .description
             .clone()
             .unwrap_or_else(|| format!("Vectrune rate limit for {}", self.config.hostname));
+        let rule_ref = self.rule_ref();
 
-        let payload = json!({
-            "name": "Vectrune Rate Limiting",
-            "kind": "zone",
-            "phase": "http_ratelimit",
-            "rules": [
-                {
-                    "action": self.config.action,
-                    "expression": expression,
-                    "description": description,
-                    "enabled": true,
-                    "ratelimit": {
-                        "characteristics": ["ip.src", "cf.colo.id"],
-                        "period": self.config.period,
-                        "requests_per_period": self.config.requests_per_period,
-                        "mitigation_timeout": self.config.mitigation_timeout
-                    }
-                }
-            ]
+        let rule_payload = json!({
+            "ref": rule_ref,
+            "action": self.config.action,
+            "expression": expression,
+            "description": description,
+            "enabled": true,
+            "ratelimit": {
+                "characteristics": ["ip.src", "cf.colo.id"],
+                "period": self.config.period,
+                "requests_per_period": self.config.requests_per_period,
+                "mitigation_timeout": self.config.mitigation_timeout
+            }
         });
 
-        let resp = self
+        // Inspect the existing http_ratelimit entrypoint ruleset first so we never
+        // replace or delete unrelated rate-limit rules in the same Cloudflare zone.
+        let existing_resp = self
             .client
-            .put(&url)
+            .get(&entrypoint_url)
             .bearer_auth(&token)
-            .json(&payload)
             .send()
-            .map_err(|e| WorkerError::Unknown(format!("Network error applying WAF rule: {e}")))?;
+            .map_err(|e| WorkerError::Unknown(format!("Network error querying WAF ruleset: {e}")))?;
+        let existing_status = existing_resp.status();
+
+        let (resp, operation) = if existing_status.as_u16() == 404 {
+            // No entrypoint ruleset exists in this zone yet; create it with our rule.
+            let payload = json!({
+                "name": "Vectrune Rate Limiting",
+                "kind": "zone",
+                "phase": "http_ratelimit",
+                "rules": [rule_payload]
+            });
+            let resp = self
+                .client
+                .put(&entrypoint_url)
+                .bearer_auth(&token)
+                .json(&payload)
+                .send()
+                .map_err(|e| WorkerError::Unknown(format!("Network error creating WAF ruleset: {e}")))?;
+            (resp, "created_ruleset")
+        } else {
+            let existing_body: Value = existing_resp
+                .json()
+                .map_err(|e| WorkerError::Unknown(format!("Invalid WAF ruleset JSON: {e}")))?;
+            if !existing_status.is_success()
+                || existing_body.get("success").and_then(Value::as_bool) != Some(true)
+            {
+                return Err(WorkerError::Failed(format!(
+                    "Cloudflare WAF ruleset lookup failed (HTTP {existing_status})"
+                )));
+            }
+            let ruleset_id = existing_body
+                .pointer("/result/id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    WorkerError::Failed("Cloudflare WAF ruleset response missing result.id".to_string())
+                })?;
+            let existing_rule_id = existing_body
+                .pointer("/result/rules")
+                .and_then(Value::as_array)
+                .and_then(|rules| {
+                    rules.iter().find_map(|rule| {
+                        let ref_matches = rule.get("ref").and_then(Value::as_str) == Some(rule_ref.as_str());
+                        let expr_matches = rule.get("expression").and_then(Value::as_str) == Some(expression.as_str());
+                        let desc_matches = rule.get("description").and_then(Value::as_str).is_some_and(|d| {
+                            d == description || d.starts_with("Vectrune rate limit for ")
+                        });
+                        if ref_matches || (expr_matches && desc_matches) {
+                            rule.get("id").and_then(Value::as_str).map(String::from)
+                        } else {
+                            None
+                        }
+                    })
+                });
+
+            if let Some(rule_id) = existing_rule_id {
+                let patch_url = format!(
+                    "{}/zones/{}/rulesets/{}/rules/{}",
+                    self.api_base(),
+                    zone_id,
+                    ruleset_id,
+                    rule_id
+                );
+                let resp = self
+                    .client
+                    .patch(&patch_url)
+                    .bearer_auth(&token)
+                    .json(&rule_payload)
+                    .send()
+                    .map_err(|e| WorkerError::Unknown(format!("Network error updating WAF rule: {e}")))?;
+                (resp, "updated_rule")
+            } else {
+                let post_url = format!(
+                    "{}/zones/{}/rulesets/{}/rules",
+                    self.api_base(),
+                    zone_id,
+                    ruleset_id
+                );
+                let resp = self
+                    .client
+                    .post(&post_url)
+                    .bearer_auth(&token)
+                    .json(&rule_payload)
+                    .send()
+                    .map_err(|e| WorkerError::Unknown(format!("Network error adding WAF rule: {e}")))?;
+                (resp, "added_rule")
+            }
+        };
+
         let status = resp.status();
         let body: Value = resp
             .json()
@@ -234,6 +330,7 @@ impl CloudflareWaf {
 
         Ok(json!({
             "applied": true,
+            "operation": operation,
             "hostname": self.config.hostname,
             "zone_id": zone_id,
             "action": self.config.action,

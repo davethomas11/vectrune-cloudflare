@@ -41,7 +41,7 @@ where
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const DEFAULT_API_BASE: &str = "https://api.cloudflare.com/client/v4";
@@ -81,6 +81,8 @@ pub struct WorkerConfig {
     pub preload_ttl_seconds: Option<u64>,
     #[serde(default)]
     pub root_post_path: Option<String>,
+    #[serde(default)]
+    pub output_dir: Option<String>,
     #[serde(default)]
     pub api_base: Option<String>,
 }
@@ -357,26 +359,105 @@ impl CloudflareWorker {
         Ok((bundled, "rune"))
     }
 
-    pub fn bundle(&self, input: BundleInput) -> Result<BundleReport, WorkerError> {
-        let (script, mode) = self.build_worker_script()?;
-        if let Some(ref out_path) = input.output_path {
-            if let Some(parent) = Path::new(out_path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        WorkerError::Failed(format!("Failed to create output directory: {e}"))
-                    })?;
+    fn write_bundle_output(&self, out_path: &str, script: &str) -> Result<String, WorkerError> {
+        if out_path.is_empty() || out_path.contains('\0') {
+            return Err(WorkerError::Failed(
+                "output_path must be a non-empty relative path".to_string(),
+            ));
+        }
+        let rel = Path::new(out_path);
+        if rel.is_absolute() {
+            return Err(WorkerError::Failed(
+                "output_path must be a relative path within the configured output_dir".to_string(),
+            ));
+        }
+        let mut clean_rel = PathBuf::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(part) => clean_rel.push(part),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(WorkerError::Failed(
+                        "output_path cannot contain parent traversal ('..') or root components"
+                            .to_string(),
+                    ));
                 }
             }
-            fs::write(out_path, &script).map_err(|e| {
-                WorkerError::Failed(format!("Failed to write bundle to '{out_path}': {e}"))
-            })?;
         }
+        if clean_rel.as_os_str().is_empty() {
+            return Err(WorkerError::Failed(
+                "output_path must name a file".to_string(),
+            ));
+        }
+
+        let base_dir = match self.config.output_dir.as_deref() {
+            Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+            _ => env::current_dir().map_err(|e| {
+                WorkerError::Failed(format!("Failed to resolve working directory: {e}"))
+            })?,
+        };
+        let canonical_base = fs::canonicalize(&base_dir).map_err(|e| {
+            WorkerError::Failed(format!(
+                "Failed to resolve output base directory '{}': {e}",
+                base_dir.display()
+            ))
+        })?;
+        let target = canonical_base.join(&clean_rel);
+
+        // Ensure no existing ancestor directory escapes the base directory via symlinks.
+        let mut ancestor = target.parent();
+        while let Some(dir) = ancestor {
+            if dir.exists() {
+                let canonical_ancestor = fs::canonicalize(dir).map_err(|e| {
+                    WorkerError::Failed(format!("Failed to inspect output directory: {e}"))
+                })?;
+                if !canonical_ancestor.starts_with(&canonical_base) {
+                    return Err(WorkerError::Failed(
+                        "output_path escapes the allowed output directory".to_string(),
+                    ));
+                }
+                break;
+            }
+            ancestor = dir.parent();
+        }
+
+        // Refuse to overwrite a symlink target.
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(WorkerError::Failed(
+                    "output_path cannot target a symbolic link".to_string(),
+                ));
+            }
+        }
+
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    WorkerError::Failed(format!("Failed to create output directory: {e}"))
+                })?;
+            }
+        }
+        fs::write(&target, script).map_err(|e| {
+            WorkerError::Failed(format!(
+                "Failed to write bundle to '{}': {e}",
+                clean_rel.display()
+            ))
+        })?;
+        Ok(clean_rel.to_string_lossy().into_owned())
+    }
+
+    pub fn bundle(&self, input: BundleInput) -> Result<BundleReport, WorkerError> {
+        let (script, mode) = self.build_worker_script()?;
+        let written_path = match input.output_path.as_deref() {
+            Some(out_path) => Some(self.write_bundle_output(out_path, &script)?),
+            None => None,
+        };
         Ok(BundleReport {
             script_name: self.config.script_name.clone(),
             mode: mode.to_string(),
             bytes: script.len(),
             compatibility_date: self.compatibility_date().to_string(),
-            output_path: input.output_path,
+            output_path: written_path,
             vars_count: self.config.vars.len(),
             preload_count: self.config.preload.len(),
         })
@@ -385,16 +466,7 @@ impl CloudflareWorker {
     pub fn deploy(&self, input: DeployInput) -> Result<Value, WorkerError> {
         let (script, mode) = self.build_worker_script()?;
         if let Some(ref out_path) = input.output_path {
-            if let Some(parent) = Path::new(out_path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        WorkerError::Failed(format!("Failed to create output directory: {e}"))
-                    })?;
-                }
-            }
-            fs::write(out_path, &script).map_err(|e| {
-                WorkerError::Failed(format!("Failed to write bundle to '{out_path}': {e}"))
-            })?;
+            self.write_bundle_output(out_path, &script)?;
         }
         if input.dry_run {
             return Ok(json!({
